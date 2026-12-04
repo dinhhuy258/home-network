@@ -2,7 +2,7 @@
   "tagOwners": {
     // tag:server: machines I administer (pve1, NAS, unem...). Destination only, no outbound grants.
     // tag:incus, tag:caddy, tag:immich: one tag per service that needs its own outbound grants.
-    // tag:ci: ephemeral GitHub Actions runners (bx deploy), joined through an OAuth client.
+    // tag:ci: ephemeral GitHub Actions runners (Bunnix Remote deploy), joined through an OAuth client.
     "tag:server":       ["autogroup:admin"],
     "tag:incus":        ["autogroup:admin"],
     "tag:caddy":        ["autogroup:admin"],
@@ -23,6 +23,7 @@
     "llm":           "10.250.0.13",
     "auth":          "10.250.0.17",
     "databasus":     "10.250.0.18",
+    "bunnix":        "10.250.0.20",
     "postgresql":    "192.168.20.9",
     "nas":           "192.168.10.31",
     "unem":          "100.97.2.82",
@@ -43,6 +44,7 @@
     { "src": ["tag:caddy"], "dst": ["hermes"], "ip": ["tcp:9119", "tcp:8642"] },
     { "src": ["tag:caddy"], "dst": ["llm"], "ip": ["tcp:20128"] },
     { "src": ["tag:caddy"], "dst": ["auth"], "ip": ["tcp:1411"] },
+    { "src": ["tag:caddy"], "dst": ["bunnix"], "ip": ["tcp:8080"] },
 
     // Immich in LXC 305 may reach only the Immich ML server on Oracle, on tcp:3003.
     { "src": ["tag:immich"], "dst": ["immich-ml"], "ip": ["tcp:3003"] },
@@ -56,7 +58,7 @@
     // The grant matches only because hermes-egress.service on the incus host keeps the container source IP on the tailnet.
     { "src": ["hermes"], "dst": ["mikrotik", "aruba-vc"], "ip": ["tcp:22"] },
 
-    // GitHub Actions may only SSH to the Oracle host, to deploy bx.
+    // GitHub Actions may only SSH to the Oracle host, to deploy Bunnix Remote.
     { "src": ["tag:ci"], "dst": ["tag:incus"], "ip": ["tcp:22"] }
   ],
 
@@ -64,13 +66,13 @@
   "ssh": [
     { "action": "accept", "src": ["autogroup:member"], "dst": ["tag:server"], "users": ["autogroup:nonroot", "root"] },
 
-    // GitHub Actions deploys bx to the Oracle host as ubuntu (no root).
+    // GitHub Actions deploys Bunnix Remote to the Oracle host as ubuntu (no root).
     { "action": "accept", "src": ["tag:ci"], "dst": ["tag:incus"], "users": ["ubuntu"] }
   ],
 
   "tests": [
     { "src": "duongdinhhuy1993@gmail.com", "accept": ["192.168.20.5:443", "192.168.10.21:8006", "100.79.97.44:22"] },
-    { "src": "tag:caddy",        "accept": ["10.250.0.10:5678", "10.250.0.18:4005"], "deny": ["192.168.20.7:8123", "192.168.10.21:8006", "192.168.20.9:5432"] },
+    { "src": "tag:caddy",        "accept": ["10.250.0.10:5678", "10.250.0.18:4005", "10.250.0.20:8080"], "deny": ["192.168.20.7:8123", "192.168.10.21:8006", "192.168.20.9:5432"] },
     { "src": "databasus",        "accept": ["192.168.20.9:5432", "100.97.2.82:5432", "192.168.10.31:445"], "deny": ["192.168.10.21:8006", "192.168.20.7:8123", "192.168.10.31:5000"] },
     { "src": "tag:immich",       "accept": ["100.85.241.109:3003"], "deny": ["192.168.20.9:5432", "192.168.10.21:8006"] },
     { "src": "tag:incus",        "accept": ["192.168.20.5:443"], "deny": ["192.168.20.7:8123", "192.168.10.21:8006", "192.168.10.1:22", "192.168.10.10:22", "192.168.10.1:8291", "192.168.10.10:4343", "192.168.10.11:22"] },
