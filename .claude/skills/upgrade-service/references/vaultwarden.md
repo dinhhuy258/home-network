@@ -62,12 +62,31 @@ Poll every 60 s. Then:
 pct exec <ID> -- bash -c 'grep -E "^error|Finished" /tmp/vw-build.log | tail -5; /tmp/vaultwarden-src/target/release/vaultwarden --version'
 ```
 
-About 6 minutes, plus the toolchain download on a new Rust version.
+Between 6 and 25 minutes with 4 cores, plus the toolchain download on a new Rust version.
+
+### Download the web-vault
+
+Download and verify the archive while the old version still runs, because GitHub can be slow (about 60 KB/s for a 42 MB file).
+
+```bash
+pct exec <ID> -- systemd-run --unit=vw-dl --working-directory=/tmp \
+  -p StandardOutput=truncate:/tmp/vw-dl.log -p StandardError=append:/tmp/vw-dl.log \
+  /usr/bin/curl -fsSL -C - --retry 10 --retry-all-errors --speed-limit 5000 --speed-time 30 \
+  -o /tmp/bw_web_<WV_TAG>.tar.gz https://github.com/dani-garcia/bw_web_builds/releases/download/<WV_TAG>/bw_web_<WV_TAG>.tar.gz
+```
+
+Poll `vw-dl` every 15 s. Then:
+
+```bash
+pct exec <ID> -- bash -c 'cd /tmp && curl -fsSL https://github.com/dani-garcia/bw_web_builds/releases/download/<WV_TAG>/sha256sums.txt | grep -E "bw_web_<WV_TAG>.tar.gz$" | sha256sum -c - && tar tzf bw_web_<WV_TAG>.tar.gz >/dev/null && echo archive-ok'
+```
+
+Continue only when it prints `archive-ok`; the next step stops the service.
 
 ### Install binary and web-vault, then verify
 
 ```bash
-pct exec <ID> -- bash -c 'cd /tmp && curl -fsSLO https://github.com/dani-garcia/bw_web_builds/releases/download/<WV_TAG>/bw_web_<WV_TAG>.tar.gz && systemctl stop vaultwarden && cp /tmp/vaultwarden-src/target/release/vaultwarden /opt/vaultwarden/bin/vaultwarden && chown vaultwarden:vaultwarden /opt/vaultwarden/bin/vaultwarden && rm -rf /opt/vaultwarden/web-vault && mkdir -p /opt/vaultwarden/web-vault && tar xzf bw_web_<WV_TAG>.tar.gz --strip-components=1 -C /opt/vaultwarden/web-vault && chown -R root:root /opt/vaultwarden/web-vault && rm bw_web_<WV_TAG>.tar.gz && systemctl start vaultwarden && sleep 5 && systemctl is-active vaultwarden && /opt/vaultwarden/bin/vaultwarden --version && cat /opt/vaultwarden/web-vault/version.json && journalctl -u vaultwarden -n 20 --no-pager'
+pct exec <ID> -- bash -c 'cd /tmp && systemctl stop vaultwarden && cp /tmp/vaultwarden-src/target/release/vaultwarden /opt/vaultwarden/bin/vaultwarden && chown vaultwarden:vaultwarden /opt/vaultwarden/bin/vaultwarden && rm -rf /opt/vaultwarden/web-vault && mkdir -p /opt/vaultwarden/web-vault && tar xzf bw_web_<WV_TAG>.tar.gz --strip-components=1 -C /opt/vaultwarden/web-vault && chown -R root:root /opt/vaultwarden/web-vault && rm bw_web_<WV_TAG>.tar.gz && systemctl start vaultwarden && sleep 5 && systemctl is-active vaultwarden && /opt/vaultwarden/bin/vaultwarden --version && cat /opt/vaultwarden/web-vault/version.json && journalctl -u vaultwarden -n 20 --no-pager'
 ```
 
 Expect `Rocket has launched from http://0.0.0.0:8000` in the log. Then:
@@ -81,7 +100,8 @@ pct exec <ID> -- bash -c 'curl -s http://127.0.0.1:8000/api/config | grep -oE "\
 ## Clean up
 
 ```bash
-pct exec <ID> -- rm -rf /tmp/vaultwarden-src /tmp/vw-build.log
+pct exec <ID> -- rm -rf /tmp/vaultwarden-src /tmp/vw-build.log /tmp/vw-dl.log
+pct exec <ID> -- rmdir /tmp/data    # empty directory that `vaultwarden --version` creates in its working directory
 pct exec <ID> -- /root/.cargo/bin/rustup toolchain list
 pct exec <ID> -- /root/.cargo/bin/rustup toolchain uninstall <old pinned versions>
 pct fstrim <ID>
