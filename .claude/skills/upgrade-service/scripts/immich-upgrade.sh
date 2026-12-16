@@ -3,26 +3,107 @@
 # community-scripts ct/immich.sh. Postgres, Redis and ML are external, so the
 # VectorChord and machine-learning steps are left out. Maintenance mode is skipped:
 # the server has a single user, so stopping immich-web is enough.
-# Upstream sync: community-scripts ProxmoxVE ct/immich.sh @ 5515363c84 (2026-09-29).
+# The image-processing libraries and the restic binaries come prebuilt from the
+# images that the Dockerfile of RELEASE pins. Upstream compiles restic with Go instead.
+# These images, the source and the packages are fetched before immich-web stops.
+# Upstream sync: community-scripts ProxmoxVE ct/immich.sh @ 30b24ca85d (2026-12-15).
 # Update this line whenever the script is re-matched against upstream.
-set -euo pipefail
+set -Eeuo pipefail
 
-: "${RELEASE:?set RELEASE to the Immich tag, e.g. v3.2.4}"
+: "${RELEASE:?set RELEASE to the Immich tag, e.g. v3.4.2}"
+: "${NODE_MAJOR:?set NODE_MAJOR to the NODE_VERSION in ct/immich.sh, e.g. 26}"
 INSTALL_DIR=/opt/immich
 UPLOAD_DIR=$INSTALL_DIR/upload
 SRC_DIR=$INSTALL_DIR/source
 APP_DIR=$INSTALL_DIR/app
 PLUGIN_DIR=$APP_DIR/plugins/immich-plugin-core
 GEO_DIR=$INSTALL_DIR/geodata
+# On disk on purpose: /tmp is a tmpfs, and the unpacked base image would fill the RAM
+STAGING_DIR=/opt/staging/immich-upgrade
+BASE_MARKER=/root/.immich_base_image
+RESTIC_MARKER=/root/.immich_restic
+export DEBIAN_FRONTEND=noninteractive
 
-trap 'echo "=== $(date +%T) FAILED (exit $?) at line $LINENO. immich-web stays stopped; re-running with the same RELEASE is safe ==="' ERR
+WEB_STATE="was not stopped by this run"
+trap 'echo "=== $(date +%T) FAILED (exit $?) at line $LINENO. immich-web $WEB_STATE; re-running with the same RELEASE is safe ==="' ERR
+
+# Print the first pinned reference to image $1 in the server Dockerfile
+image_ref() {
+  grep -oE "$1:[^ ]+@sha256:[0-9a-f]+" "$SRC_DIR"/server/Dockerfile | head -n1
+}
+
+# Unpack image $1 into $STAGING_DIR/$2/rootfs
+unpack_image() {
+  # skopeo refuses a reference with both a tag and a digest; the digest is the pin
+  skopeo copy --retry-times 3 --override-os linux --override-arch amd64 \
+    "docker://${1%%:*}@${1#*@}" "oci:$STAGING_DIR/$2-oci:img"
+  umoci unpack --rootless --image "$STAGING_DIR/$2-oci:img" "$STAGING_DIR/$2"
+  rm -rf "${STAGING_DIR:?}/$2-oci"
+}
+
+echo "=== $(date +%T) Preparing packages ==="
+rm -rf "$STAGING_DIR"
+mkdir -p "$STAGING_DIR"
+sed -i "s|deb.nodesource.com/node_[0-9]*\.x|deb.nodesource.com/node_${NODE_MAJOR}.x|" /etc/apt/sources.list.d/nodesource.sources
+apt-get update
+# The prebuilt libraries link against the -dev packages; pigz compresses database backups
+apt-get install -y liblcms2-dev libjpeg62-turbo-dev libspng-dev libexif-dev libopenjp2-7-dev libaom-dev libde265-dev pigz mise
+apt-get install -y --no-install-recommends skopeo umoci
+apt-get install -y --download-only nodejs
+
+echo "=== $(date +%T) Fetching Immich $RELEASE ==="
+rm -rf "${SRC_DIR:?}"
+mkdir -p "$SRC_DIR"
+curl -fsSL --retry 3 "https://github.com/immich-app/immich/archive/refs/tags/${RELEASE}.tar.gz" |
+  tar -xz --strip-components=1 -C "$SRC_DIR"
+BASE_REF="$(image_ref ghcr.io/immich-app/base-server-dev)"
+RESTIC_REF="$(image_ref ghcr.io/futo-org/restic)"
+RESTIC_PROXY_REF="$(image_ref ghcr.io/futo-org/backups/restic-proxy)"
+
+if [[ "$(cat "$BASE_MARKER" 2>/dev/null)" != "$BASE_REF" ]]; then
+  echo "=== $(date +%T) Fetching prebuilt libraries ==="
+  unpack_image "$BASE_REF" base
+fi
+
+if [[ "$(cat "$RESTIC_MARKER" 2>/dev/null)" != "$RESTIC_REF $RESTIC_PROXY_REF" || ! -x /usr/local/bin/restic || ! -x /usr/local/bin/restic-proxy ]]; then
+  echo "=== $(date +%T) Installing restic for FUTO Backups ==="
+  unpack_image "$RESTIC_REF" restic
+  unpack_image "$RESTIC_PROXY_REF" restic-proxy
+  "$STAGING_DIR"/restic/rootfs/usr/bin/restic version
+  install -m 0755 "$STAGING_DIR"/restic/rootfs/usr/bin/restic /usr/local/bin/restic
+  install -m 0755 "$STAGING_DIR"/restic-proxy/rootfs/usr/local/bin/restic-proxy /usr/local/bin/restic-proxy
+  echo "$RESTIC_REF $RESTIC_PROXY_REF" >"$RESTIC_MARKER"
+fi
 
 echo "=== $(date +%T) Stopping immich-web ==="
 systemctl stop immich-web
+WEB_STATE="stays stopped"
 
-/root/immich-compile.sh
+echo "=== $(date +%T) Installing Node $NODE_MAJOR ==="
+apt-get install -y nodejs
+[[ "$(node -p 'process.versions.node.split(".")[0]')" == "$NODE_MAJOR" ]]
+# Node 25 and later do not ship corepack
+npm install -g --force corepack@latest
+corepack enable pnpm
 
-echo "=== $(date +%T) Fetching Immich $RELEASE ==="
+if [[ -d "$STAGING_DIR"/base ]]; then
+  echo "=== $(date +%T) Installing prebuilt libraries ==="
+  # Leave out the node runtime, global node modules and ffmpeg of the base image
+  tar -C "$STAGING_DIR"/base/rootfs/usr/local \
+    --exclude=./bin/node --exclude=./bin/npm --exclude=./bin/npx --exclude=./bin/corepack \
+    --exclude=./bin/ffmpeg --exclude=./bin/ffprobe \
+    --exclude=./lib/node_modules --exclude=./include/node \
+    -cf - . | tar -C /usr/local --no-same-owner -xf -
+  ldconfig /usr/local/lib
+  vips --version
+  pkg-config --exists vips
+  echo "$BASE_REF" >"$BASE_MARKER"
+  # Leftovers of libraries compiled in the container
+  rm -rf /opt/staging/base-images /opt/staging/image-source /root/.immich_library_revisions
+fi
+rm -rf "$STAGING_DIR"
+
+echo "=== $(date +%T) Preparing the app directory ==="
 # Keep start.sh across the wipe of APP_DIR. A previous interrupted run leaves APP_DIR
 # empty, so regenerate the file when it is missing (mirrors upstream).
 if grep -qs "set -a" "$APP_DIR"/bin/start.sh && grep -qs "warnings" "$APP_DIR"/bin/start.sh; then
@@ -41,11 +122,8 @@ EOF
 fi
 (
   shopt -s dotglob
-  rm -rf "${APP_DIR:?}"/* "${SRC_DIR:?}"
+  rm -rf "${APP_DIR:?}"/*
 )
-mkdir -p "$SRC_DIR"
-curl -fsSL --retry 3 "https://github.com/immich-app/immich/archive/refs/tags/${RELEASE}.tar.gz" |
-  tar -xz --strip-components=1 -C "$SRC_DIR"
 
 PNPM_VERSION="$(jq -r '.packageManager | split("@")[1] | split("+")[0]' "$SRC_DIR"/package.json)"
 export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
@@ -60,7 +138,7 @@ pnpm --filter @immich/sdk --filter @immich/plugin-sdk --filter immich install --
 pnpm --filter @immich/sdk --filter @immich/plugin-sdk --filter immich build
 pnpm --filter immich --prod --no-optional deploy "$APP_DIR"
 export SHARP_FORCE_GLOBAL_LIBVIPS=true
-pnpm --dir "$APP_DIR/node_modules/sharp" exec npm run build
+pnpm --config.verify-deps-before-run=false --dir "$APP_DIR/node_modules/sharp" exec npm run build
 
 if [[ -f "$APP_DIR/helmet.json" ]]; then
   jq '.contentSecurityPolicy.directives["upgrade-insecure-requests"] = null' "$APP_DIR/helmet.json" >"$APP_DIR/helmet.json.tmp" && mv "$APP_DIR/helmet.json.tmp" "$APP_DIR/helmet.json"
@@ -83,7 +161,8 @@ mv "$INSTALL_DIR"/start.sh "$APP_DIR"/bin
 echo "=== $(date +%T) [3/3] Plugins ==="
 cd "$SRC_DIR"
 export MISE_TRUSTED_CONFIG_PATHS="$SRC_DIR"/mise.toml
-export MISE_DISABLE_TOOLS=github:jellyfin/jellyfin-ffmpeg
+export MISE_DISABLE_TOOLS=github:jellyfin/jellyfin-ffmpeg,java,terragrunt,opentofu,restic,npm:@openapitools/openapi-generator-cli,npm:oazapfts
+export MISE_LOCKFILE_MODE=merge MISE_LOCKFILE_PLATFORMS=linux-x64
 mise_ok=0
 for i in 1 2 3; do
   mise install && {
@@ -96,7 +175,8 @@ done
 [[ "$mise_ok" -eq 1 ]] || { echo "=== $(date +%T) mise install failed 3 times ==="; false; }
 export PATH="$(mise bin-paths 2>/dev/null | tr '\n' ':')$PATH"
 if ! command -v extism-js >/dev/null 2>&1; then
-  curl -fsSL --retry 3 -o /tmp/extism-js.gz "https://github.com/extism/js-pdk/releases/download/v1.6.0/extism-js-x86_64-linux-v1.6.0.gz"
+  EXTISM_VERSION="$(grep -oP '"github:extism/js-pdk"\s*=\s*"\K[^"]+' "$SRC_DIR"/mise.toml)"
+  curl -fsSL --retry 3 -o /tmp/extism-js.gz "https://github.com/extism/js-pdk/releases/download/${EXTISM_VERSION}/extism-js-x86_64-linux-${EXTISM_VERSION}.gz"
   gunzip -f /tmp/extism-js.gz
   install -m 0755 /tmp/extism-js /usr/local/bin/extism-js
   rm -f /tmp/extism-js
