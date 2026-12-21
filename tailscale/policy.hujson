@@ -25,7 +25,6 @@
     "databasus":     "10.250.0.18",
     "bunnix":        "10.250.0.20",
     "postgresql":    "192.168.20.9",
-    "mariadb":       "192.168.20.10",
     "mariadb-incus": "10.250.0.19",
     "nas":           "192.168.10.31",
     "unem":          "100.97.2.82",
@@ -56,10 +55,7 @@
     { "src": ["databasus"], "dst": ["postgresql", "unem"], "ip": ["tcp:5432"] },
     { "src": ["databasus"], "dst": ["nas"], "ip": ["tcp:445"] },
 
-    // The unem server (VPS) may reach only MariaDB, for the unem.vn WordPress database.
-    { "src": ["unem"], "dst": ["mariadb"], "ip": ["tcp:3306"] },
-
-    // The unem server (VPS) may also reach MariaDB on Oracle, for the unem.vn WordPress database.
+    // The unem server (VPS) may reach only MariaDB on Oracle, for the unem.vn WordPress database.
     { "src": ["unem"], "dst": ["mariadb-incus"], "ip": ["tcp:3306"] },
 
     // Only Hermes on Oracle may SSH to the MikroTik and read the Aruba Virtual Controller CLI (read-only user).
@@ -87,7 +83,7 @@
     { "src": "hermes",           "accept": ["192.168.20.5:443", "192.168.10.1:22", "192.168.10.10:22"], "deny": ["192.168.10.1:8291", "192.168.10.10:4343", "192.168.20.7:8123"] },
     { "src": "n8n",              "accept": ["192.168.20.5:443"], "deny": ["192.168.10.1:22", "192.168.10.10:22"] },
     { "src": "tag:server",       "deny":   ["192.168.20.7:8123"] },
-    { "src": "unem",             "accept": ["192.168.20.10:3306", "10.250.0.19:3306"], "deny": ["192.168.20.9:5432", "192.168.20.17:53", "192.168.10.21:8006", "192.168.10.31:445"] },
+    { "src": "unem",             "accept": ["10.250.0.19:3306"], "deny": ["192.168.20.10:3306", "192.168.20.9:5432", "192.168.20.17:53", "192.168.10.21:8006", "192.168.10.31:445"] },
     { "src": "tag:ci",           "accept": ["100.114.42.36:22"], "deny": ["100.114.42.36:443", "192.168.20.5:443", "192.168.10.1:22", "100.79.97.44:22"] }
   ]
 }
