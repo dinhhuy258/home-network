@@ -10,9 +10,10 @@ Two Wyoming servers installed from PyPI into their own Python venvs; there is no
 | Speech-to-text | Unit `wyoming-whisper`, venv `/opt/wyoming-whisper/.venv`, package `wyoming-faster-whisper[sherpa]` (upstream OHF-Voice/wyoming-faster-whisper), port 10300 |
 | Text-to-speech | Unit `wyoming-piper`, venv `/opt/wyoming-piper/.venv`, package `wyoming-piper` (upstream OHF-Voice/wyoming-piper), port 10200 |
 | Models | `/opt/wyoming-whisper/data` and `/opt/wyoming-piper/data`; kept across upgrades |
-| Model choice | Whisper runs `--model auto --language en`, which picks sherpa-onnx Parakeet TDT 0.6B v2 int8; without `--language en` auto falls back to faster-whisper base-int8. Piper runs voice `en_US-lessac-medium` with `--update-voices` |
+| Model choice | Whisper runs `--model auto --language en`, which picks sherpa-onnx Parakeet TDT 0.6B v2 int8; without `--language en` auto falls back to faster-whisper base-int8. Piper runs voice `en_US-lessac-medium` with `--update-voices` and `--sentence-silence 0.6` |
+| Sentence silence | `--sentence-silence 0.6` adds silence after each streamed sentence, so the audio that Home Assistant's ffmpeg and the Kiosk Satellite player hold back during a tool call is silence, not the last word; keep it in `ExecStart` |
 | Database | None; no secrets in the guest |
-| Consumer | Home Assistant Wyoming integrations `stt.faster_whisper_2` and `tts.piper_2`, used by the Assist pipeline "Hermes" |
+| Consumer | Home Assistant Wyoming integrations `stt.faster_whisper_en` and `tts.piper`; the Assist pipeline "Hermes" uses both, "Hermes Vietnamese" uses `tts.piper` with voice `vi_VN-vais1000-medium` |
 
 Keep the `[sherpa]` extra on every Whisper install: without it the Parakeet model cannot load. Do not add `transformers`, `onnx_asr` or other extras; they are not used.
 
@@ -61,7 +62,7 @@ Expect both units `active`, both ports listening on `0.0.0.0`, and in the Whispe
 python3 -I <scratchpad>/wyoming_roundtrip.py "Turn on the living room light."
 ```
 
-Expect the sentence back verbatim, with STT around 1.5 s. In Home Assistant, `stt.faster_whisper_2` and `tts.piper_2` must not be `unavailable`; the Wyoming integration reconnects on its own after the restart.
+Expect the sentence back verbatim, with STT around 1.5 s. In Home Assistant, `stt.faster_whisper_en` and `tts.piper` must not be `unavailable`; the Wyoming integration reconnects on its own after the restart.
 
 ## Clean up
 
