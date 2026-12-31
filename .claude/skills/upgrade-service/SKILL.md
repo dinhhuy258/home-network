@@ -17,6 +17,7 @@ Read the reference for the requested service first and follow it together with t
 | Frigate | `references/frigate.md` | Proxmox LXC `frigate` on pve2, Docker Compose | none, all commands inline |
 | Vaultwarden | `references/vaultwarden.md` | Proxmox LXC `vaultwarden` | none, all commands inline |
 | Voice (Wyoming Whisper and Piper) | `references/voice.md` | Proxmox LXC `voice` on pve1 | none, all commands inline |
+| Vietnamese voice (Wyoming VieNeu and TinyASR) | `references/voice-vi.md` | Proxmox LXC `voice` on pve1 | `scripts/tinyasr_build.py`, `scripts/voice_vi_check.py`, `scripts/wyoming_vieneu.py` (copy of `/opt/vieneu/wyoming_vieneu.py` in the guest) |
 | Databasus | `references/databasus.md` | Incus container `databasus` on the Oracle host `incus` | `scripts/databasus-build.sh` (copy of `/root/build-databasus.sh` in the container) |
 
 ## Pick the reference
