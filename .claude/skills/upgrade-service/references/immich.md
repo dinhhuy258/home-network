@@ -28,7 +28,7 @@ gh api 'repos/community-scripts/ProxmoxVE/commits?path=ct/immich.sh&per_page=10'
 gh release list -R immich-app/immich -L 5
 ```
 
-If commits newer than the recorded one exist, diff the upstream file between the recorded commit and `main`, and carry the changes over to `scripts/immich-upgrade.sh`: new build steps, a changed plugin path, new packages or changed mise settings. If upstream dropped its HEIC `media.repository.js` hotfix, drop ours too. Then update the sync line in the script header.
+If commits newer than the recorded one exist, diff the upstream file between the recorded commit and `main`, and carry the changes over to `scripts/immich-upgrade.sh`: new build steps, a changed plugin path, new packages or changed mise settings. Then update the sync line in the script header.
 
 Release notes to check for every version in between:
 - removed env vars, in both the server and the ML `.env`
@@ -43,7 +43,7 @@ Release notes to check for every version in between:
 pct set <ID> --memory 8192
 ```
 
-Offer it, do not require it. The extra resources only speed up the build, and the clean-up sets them back to the recorded values once it is done.
+Offer it before every build: the server build compiles a Rust addon. The clean-up sets the memory back to the recorded value once it is done.
 
 ### Copy the script into <ID>
 
@@ -68,6 +68,10 @@ pct exec <ID> -- bash -c 'md5sum /root/immich-upgrade.sh; bash -n /root/immich-u
 
 The checksum in <ID> must match the local one.
 
+### Prefetch (optional)
+
+Downloads from overseas can be very slow on pve1. When they are, download the files on the Mac and put them in `/opt/immich-prefetch` in <ID> before the build. The script uses each file that is there and downloads the rest; the comment above `PREFETCH_DIR` in the script lists the accepted names.
+
 ### Build
 
 ```bash
@@ -83,7 +87,7 @@ Poll every 90 s. Then:
 pct exec <ID> -- bash -c 'grep -E "^=== " /root/immich-upgrade.log; tail -n 30 /root/immich-upgrade.log'
 ```
 
-Timings: ~6 min in total with new library and restic images, of which `immich-web` is down for ~4 min.
+`immich-web` is down for ~8 min. The script downloads the images, the source, the Rust toolchain and the crates before it stops the service.
 
 `UPGRADE TO <TAG> COMPLETE` in the log means success. A `FAILED (exit N) at line L` line means the script stopped; it also says whether `immich-web` is down. Fix the cause and re-run the same unit with the same RELEASE. The script skips images already recorded in `/root/.immich_base_image` and `/root/.immich_restic`, and regenerates `start.sh` if the wiped `app/` lost it. Delete a marker file to install its image again.
 
@@ -134,9 +138,11 @@ curl -s http://$(tailscale ip -4):3003/ping; sudo tail -n 15 /var/log/immich-ml/
 ## Clean up
 
 ```bash
-pct exec <ID> -- rm -rf /opt/staging /root/immich-upgrade.sh /root/immich-upgrade.log /root/.local/share/pnpm/store /root/.cache /tmp/node-compile-cache
+pct exec <ID> -- rm -rf /opt/staging /root/immich-upgrade.sh /root/immich-upgrade.log /root/.local/share/pnpm/store /root/.cache /tmp/node-compile-cache /opt/immich-prefetch /root/.rust /root/.rustup /root/.cargo
 pct fstrim <ID>
 ```
+
+The Rust toolchain is only needed during the build; the script installs it again when it is missing.
 
 On the Proxmox host, remove any copy leftovers with `rm -f /tmp/immich-*.sh /tmp/immich-*.sh.b64`. The copy loop removes them on success, but not when a push fails midway.
 
