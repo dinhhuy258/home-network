@@ -6,11 +6,11 @@
 # The image-processing libraries and the restic binaries come prebuilt from the
 # images that the Dockerfile of RELEASE pins. Upstream compiles restic with Go instead.
 # These images, the source and the packages are fetched before immich-web stops.
-# Upstream sync: community-scripts ProxmoxVE ct/immich.sh @ 30b24ca85d (2026-12-15).
+# Upstream sync: community-scripts ProxmoxVE ct/immich.sh @ 5cb93b1912 (2026-12-19).
 # Update this line whenever the script is re-matched against upstream.
 set -Eeuo pipefail
 
-: "${RELEASE:?set RELEASE to the Immich tag, e.g. v3.4.2}"
+: "${RELEASE:?set RELEASE to the Immich tag, e.g. v4.0.0}"
 : "${NODE_MAJOR:?set NODE_MAJOR to the NODE_VERSION in ct/immich.sh, e.g. 26}"
 INSTALL_DIR=/opt/immich
 UPLOAD_DIR=$INSTALL_DIR/upload
@@ -20,6 +20,10 @@ PLUGIN_DIR=$APP_DIR/plugins/immich-plugin-core
 GEO_DIR=$INSTALL_DIR/geodata
 # On disk on purpose: /tmp is a tmpfs, and the unpacked base image would fill the RAM
 STAGING_DIR=/opt/staging/immich-upgrade
+# Optional files downloaded elsewhere when the connection is slow; each one is used if it is there:
+# base-oci, restic-oci and restic-proxy-oci (OCI layouts tagged "img"), *.deb,
+# rust-<version>-x86_64-unknown-linux-gnu.tar.xz and cargo-home.tgz (registry and git/db of CARGO_HOME)
+PREFETCH_DIR=/opt/immich-prefetch
 BASE_MARKER=/root/.immich_base_image
 RESTIC_MARKER=/root/.immich_restic
 export DEBIAN_FRONTEND=noninteractive
@@ -35,8 +39,12 @@ image_ref() {
 # Unpack image $1 into $STAGING_DIR/$2/rootfs
 unpack_image() {
   # skopeo refuses a reference with both a tag and a digest; the digest is the pin
-  skopeo copy --retry-times 3 --override-os linux --override-arch amd64 \
-    "docker://${1%%:*}@${1#*@}" "oci:$STAGING_DIR/$2-oci:img"
+  if [[ -d "$PREFETCH_DIR/$2-oci" ]]; then
+    cp -a "$PREFETCH_DIR/$2-oci" "$STAGING_DIR/$2-oci"
+  else
+    skopeo copy --retry-times 3 --override-os linux --override-arch amd64 \
+      "docker://${1%%:*}@${1#*@}" "oci:$STAGING_DIR/$2-oci:img"
+  fi
   umoci unpack --rootless --image "$STAGING_DIR/$2-oci:img" "$STAGING_DIR/$2"
   rm -rf "${STAGING_DIR:?}/$2-oci"
 }
@@ -46,10 +54,14 @@ rm -rf "$STAGING_DIR"
 mkdir -p "$STAGING_DIR"
 sed -i "s|deb.nodesource.com/node_[0-9]*\.x|deb.nodesource.com/node_${NODE_MAJOR}.x|" /etc/apt/sources.list.d/nodesource.sources
 apt-get update
-# The prebuilt libraries link against the -dev packages; pigz compresses database backups
-apt-get install -y liblcms2-dev libjpeg62-turbo-dev libspng-dev libexif-dev libopenjp2-7-dev libaom-dev libde265-dev pigz mise
+# The prebuilt libraries link against the -dev packages; pigz compresses database backups;
+# nasm assembles the AV1 decoder of the Rust addon
+apt-get install -y liblcms2-dev libjpeg62-turbo-dev libspng-dev libexif-dev libopenjp2-7-dev libaom-dev libde265-dev pigz nasm mise
 apt-get install -y --no-install-recommends skopeo umoci
-apt-get install -y --download-only nodejs
+if compgen -G "$PREFETCH_DIR/*.deb" >/dev/null; then
+  cp "$PREFETCH_DIR"/*.deb /var/cache/apt/archives/
+fi
+apt-get install -y --download-only nodejs jellyfin-ffmpeg8
 
 echo "=== $(date +%T) Fetching Immich $RELEASE ==="
 rm -rf "${SRC_DIR:?}"
@@ -74,6 +86,39 @@ if [[ "$(cat "$RESTIC_MARKER" 2>/dev/null)" != "$RESTIC_REF $RESTIC_PROXY_REF" |
   install -m 0755 "$STAGING_DIR"/restic-proxy/rootfs/usr/local/bin/restic-proxy /usr/local/bin/restic-proxy
   echo "$RESTIC_REF $RESTIC_PROXY_REF" >"$RESTIC_MARKER"
 fi
+
+RUST_VERSION="$(grep -oP '^rust = \{ version = "\K[^"]+' "$SRC_DIR"/mise.toml)"
+echo "=== $(date +%T) Installing Rust $RUST_VERSION ==="
+export PATH="/root/.cargo/bin:/root/.rust/bin:$PATH"
+RUST_TARBALL="$PREFETCH_DIR/rust-$RUST_VERSION-x86_64-unknown-linux-gnu.tar.xz"
+if [[ -f "$RUST_TARBALL" ]]; then
+  mkdir -p "$STAGING_DIR"/rust
+  tar -xJf "$RUST_TARBALL" --strip-components=1 -C "$STAGING_DIR"/rust
+  "$STAGING_DIR"/rust/install.sh --prefix=/root/.rust --disable-ldconfig \
+    --components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu
+  rm -rf "$STAGING_DIR"/rust
+elif command -v rustup >/dev/null 2>&1; then
+  rustup toolchain install "$RUST_VERSION" --profile minimal
+  rustup default "$RUST_VERSION"
+else
+  curl -fsSL --retry 3 https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION"
+fi
+[[ "$(cargo --version)" == "cargo $RUST_VERSION "* ]]
+
+# Fetch the crates and the plugin tools now, so a slow connection does not extend the downtime
+echo "=== $(date +%T) Fetching crates and plugin tools ==="
+if [[ -f "$PREFETCH_DIR"/cargo-home.tgz ]]; then
+  mkdir -p /root/.cargo
+  tar -xzf "$PREFETCH_DIR"/cargo-home.tgz --no-same-owner -C /root/.cargo
+fi
+export CARGO_NET_RETRY=10
+(cd "$SRC_DIR"/native && cargo fetch --locked)
+MISE_TRUSTED_CONFIG_PATHS="$SRC_DIR"/mise.toml
+MISE_DISABLE_TOOLS=github:jellyfin/jellyfin-ffmpeg,java,terragrunt,opentofu,restic,rust,npm:@openapitools/openapi-generator-cli,npm:oazapfts
+MISE_LOCKFILE_MODE=merge
+MISE_LOCKFILE_PLATFORMS=linux-x64
+export MISE_TRUSTED_CONFIG_PATHS MISE_DISABLE_TOOLS MISE_LOCKFILE_MODE MISE_LOCKFILE_PLATFORMS
+(cd "$SRC_DIR" && mise install) || echo "mise prefetch failed, the plugin step tries again"
 
 echo "=== $(date +%T) Stopping immich-web ==="
 systemctl stop immich-web
@@ -102,6 +147,8 @@ if [[ -d "$STAGING_DIR"/base ]]; then
   rm -rf /opt/staging/base-images /opt/staging/image-source /root/.immich_library_revisions
 fi
 rm -rf "$STAGING_DIR"
+apt-get install -y jellyfin-ffmpeg8
+/usr/bin/ffmpeg -version | sed -n 1p
 
 echo "=== $(date +%T) Preparing the app directory ==="
 # Keep start.sh across the wipe of APP_DIR. A previous interrupted run leaves APP_DIR
@@ -134,15 +181,13 @@ pnpm config set --global dangerouslyAllowAllBuilds true
 
 echo "=== $(date +%T) [1/3] Server build ==="
 cd "$SRC_DIR"/server
-pnpm --filter @immich/sdk --filter @immich/plugin-sdk --filter immich install --frozen-lockfile
+pnpm --filter @immich/native-core --filter @immich/sdk --filter @immich/plugin-sdk --filter immich install --frozen-lockfile
+# Immich 4 decodes and resizes images in its own Rust addon, linked against the prebuilt libvips
+pnpm --filter @immich/native-core build
+rm -rf "$SRC_DIR"/native/target /root/.cargo/registry /root/.cargo/git
+echo "=== $(date +%T) Rust addon built ==="
 pnpm --filter @immich/sdk --filter @immich/plugin-sdk --filter immich build
 pnpm --filter immich --prod --no-optional deploy "$APP_DIR"
-export SHARP_FORCE_GLOBAL_LIBVIPS=true
-pnpm --config.verify-deps-before-run=false --dir "$APP_DIR/node_modules/sharp" exec npm run build
-
-if [[ -f "$APP_DIR/helmet.json" ]]; then
-  jq '.contentSecurityPolicy.directives["upgrade-insecure-requests"] = null' "$APP_DIR/helmet.json" >"$APP_DIR/helmet.json.tmp" && mv "$APP_DIR/helmet.json.tmp" "$APP_DIR/helmet.json"
-fi
 
 cp "$APP_DIR"/package.json "$APP_DIR"/bin
 sed -i "s|^start|${APP_DIR}/bin/start|" "$APP_DIR"/bin/immich-admin
@@ -150,7 +195,6 @@ sed -i "s|^start|${APP_DIR}/bin/start|" "$APP_DIR"/bin/immich-admin
 echo "=== $(date +%T) [2/3] Web + CLI build ==="
 cd "$SRC_DIR"
 echo "packageImportMethod: hardlink" >>./pnpm-workspace.yaml
-unset SHARP_FORCE_GLOBAL_LIBVIPS
 pnpm --filter @immich/sdk --filter immich-web --filter @immich/cli install --frozen-lockfile
 pnpm --filter @immich/sdk --filter immich-web --filter @immich/cli build
 pnpm --filter @immich/cli --prod --no-optional deploy "$APP_DIR"/cli
@@ -160,9 +204,6 @@ mv "$INSTALL_DIR"/start.sh "$APP_DIR"/bin
 
 echo "=== $(date +%T) [3/3] Plugins ==="
 cd "$SRC_DIR"
-export MISE_TRUSTED_CONFIG_PATHS="$SRC_DIR"/mise.toml
-export MISE_DISABLE_TOOLS=github:jellyfin/jellyfin-ffmpeg,java,terragrunt,opentofu,restic,npm:@openapitools/openapi-generator-cli,npm:oazapfts
-export MISE_LOCKFILE_MODE=merge MISE_LOCKFILE_PLATFORMS=linux-x64
 mise_ok=0
 for i in 1 2 3; do
   mise install && {
@@ -206,24 +247,6 @@ ln -s "$UPLOAD_DIR" "$APP_DIR"/upload
 ln -sfn "$GEO_DIR" "$APP_DIR"/geodata
 ln -sf "$APP_DIR"/cli/bin/immich /usr/bin/immich
 ln -sf "$APP_DIR"/bin/immich-admin /usr/bin/immich-admin
-
-# HEIC thumbnail hotfix, copied from the "MickLesk temporary patch" block in upstream
-# ct/immich.sh. Remove this block as soon as the upstream sync diff shows that block gone.
-python3 - <<'PY'
-from pathlib import Path
-p = Path('/opt/immich/app/dist/repositories/media.repository.js')
-if p.exists():
-    s = p.read_text()
-    old = "(0, sharp_1.default)(input).metadata()"
-    new = "(0, sharp_1.default)(input, { unlimited: true, limitInputPixels: false }).metadata()"
-    if new in s:
-        print('hotfix already there')
-    elif old in s:
-        p.write_text(s.replace(old, new, 1))
-        print('hotfix applied')
-    else:
-        print('pattern not found, skipped')
-PY
 
 # Upload dir is an NFS bind mount; leave its contents alone
 chown immich:immich "$INSTALL_DIR"
