@@ -3,7 +3,7 @@
 # Mirrors the build stages of the upstream Dockerfile (github.com/databasus/databasus), minus the
 # verification agent, the MySQL/MariaDB/MongoDB client tools and the embedded PostgreSQL server.
 # Lives at /root/build-databasus.sh inside the Incus container `databasus`; keep both copies identical.
-# Usage: build-databasus.sh <tag>   (for example v3.61.0)
+# Usage: build-databasus.sh <tag>   (for example v3.81.0)
 set -euo pipefail
 
 VERSION="${1:?usage: build-databasus.sh <tag>}"
@@ -15,7 +15,7 @@ export PATH=/usr/local/go/bin:/root/go/bin:/usr/local/node/bin:$PATH
 export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 
 apt-get update
-apt-get install -y --no-install-recommends ca-certificates curl xz-utils libncurses6
+apt-get install -y --no-install-recommends ca-certificates curl xz-utils libncurses6 libpq5 libreadline8t64
 
 rm -rf "$SRC"
 mkdir -p "$SRC"
@@ -37,26 +37,35 @@ corepack enable
 
 # Frontend
 cd "$SRC/frontend"
-pnpm install --frozen-lockfile
-pnpm build
+pnpm install --frozen-lockfile --ignore-scripts
+VITE_APP_VERSION="$VERSION" pnpm build
 
-# Go tools pinned to the versions the upstream Dockerfile uses
-GOOSE_VERSION=$(sed -n 's/^ARG GOOSE_VERSION=//p' "$SRC/Dockerfile")
-SWAG_VERSION=$(sed -n 's|.*swaggo/swag/cmd/swag@\(v[0-9.]*\).*|\1|p' "$SRC/Dockerfile")
-GOBIN=/usr/local/bin go install "github.com/pressly/goose/v3/cmd/goose@${GOOSE_VERSION}"
-go install "github.com/swaggo/swag/cmd/swag@${SWAG_VERSION}"
+# Databasus refuses to start when a client tool of any engine is missing. Only the PostgreSQL tools
+# are installed here, so limit the startup check to them.
+REQUIREMENTS="$SRC/backend/internal/engines/bundles/requirements.go"
+grep -q 'pgshared.GetClientToolBundles(root, !isDesktop)' "$REQUIREMENTS"
+cat > "$REQUIREMENTS" <<'EOF'
+package bundles
 
-# Backend
+import (
+	"databasus-backend/internal/engines/clienttools"
+	pgshared "databasus-backend/internal/engines/postgresql/shared"
+)
+
+func GetRequirements(root string, isDesktop bool) []clienttools.Bundle {
+	return pgshared.GetClientToolBundles(root, !isDesktop)
+}
+EOF
+
+# Backend: the SQL migrations are embedded in the binary
 cd "$SRC/backend"
 go mod download
-swag init -d . -g cmd/main.go -o swagger
-CGO_ENABLED=0 go build -o "$SRC/databasus" ./cmd
+CGO_ENABLED=0 go build -mod=readonly -o "$SRC/databasus" ./cmd/databasus
 
-# Runtime: binary, migrations, UI and the PostgreSQL client bundle only
+# Runtime: binary, UI and the PostgreSQL client bundle only
 rm -rf "$APP"
 mkdir -p "$APP/ui" "$APP/assets/tools/arm" /databasus-data
 cp "$SRC/databasus" "$APP/databasus"
-cp -r "$SRC/backend/migrations" "$APP/migrations"
 cp -r "$SRC/frontend/dist" "$APP/ui/build"
 cp -r "$SRC/assets/tools/arm/postgresql" "$APP/assets/tools/arm/postgresql"
 chmod +x "$APP"/assets/tools/arm/postgresql/*/bin/*
